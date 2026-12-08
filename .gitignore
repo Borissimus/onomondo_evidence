@@ -1,0 +1,7 @@
+# Checkout-local review artifacts
+.local/
+
+# Editor and operating-system metadata
+.DS_Store
+.idea/
+.vscode/
