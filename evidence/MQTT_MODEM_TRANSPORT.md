@@ -45,3 +45,35 @@ expose a remote raw-AT, APDU, or arbitrary upstream-JSON interface.
 
 Hostnames, addresses, credentials, device identifiers, and raw modem traces are
 omitted from this public record.
+
+## Sanitized excerpts from actual test runs
+
+These excerpts are copied from our saved execution records. Those records
+already condense repeated polling and some responses; they are not complete
+raw terminal captures. Status arrows and observation summaries below retain
+the source notation. No missing responses or timestamps have been reconstructed.
+Only selected fenced blocks are reproduced; intervening commentary is omitted.
+
+Identifiers, hostnames, and secret-file paths are replaced by stable placeholders.
+`<PROFILE_A_ICCID>` and `<BASELINE_ICCID>` refer to the same profiles across
+these evidence files. Each `<ORDER_ID_NN>` consistently identifies one order.
+`<API_KEY_FILE>` and activation-code-file placeholders denote paths, not secrets.
+The command excerpts are records for inspection, not executable instructions.
+
+### Modem-native diagnostic round trip
+
+Source: `HARDWARE.md`, section “Modem-native MQTTS validation — 2026-10-05”.
+
+```text
+A7670E firmware -> <MODEM_FIRMWARE_VERSION>
+modem TLS/MQTT -> connected to <MQTT_BROKER_HOST>:8883
+VPS presence -> <DEVICE_ID_1> data_connected
+periodic UART telemetry -> succeeded, registered_roaming, packetAttached=true, CSQ 28
+VPS diagnostics command -> <COMMAND_ID_1>
+modem-carried command/result -> succeeded, registered_roaming, packetAttached=true
+```
+
+The source states that the agent used `AGENT_NETWORK_TRANSPORT=modem`, with
+neither host PPP nor host MQTT. This excerpt records the diagnostic round trip;
+it is not a trace of profile downloading or an MQTT reconnect after a switch.
+The profile lifecycle and CMP retest excerpts above are separate executions.
