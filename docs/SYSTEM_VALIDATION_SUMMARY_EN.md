@@ -1,77 +1,45 @@
-# Onomondo SGP.32: System Architecture and Validation Summary
+# Onomondo SGP.32: System Architecture & Validation Summary
 
 ## 1. PoC scope and architectural view
 
 ### 1.1 What we set out to prove
 
-We built this PoC to test a specific architectural hypothesis: **SGP.32 profile lifecycle
-management can be offered to an IoT fleet without placing the organization-wide
-Onomondo credential or unrestricted eSIM control on each device.**
+We built this PoC to validate Onomondo’s SGP.32 API and determine whether an IoT fleet can manage
+SGP.32 profiles without exposing organization-wide Onomondo keys or granting unrestricted eSIM
+control to individual devices.
 
-Our view is that eSIM lifecycle management is a privileged backend capability,
-not a general device feature. The IoT device provides the cellular bearer,
-reports its connectivity state, and accepts only device-scoped, typed commands.
-The trusted backend owns authorization, policy, serialization, upstream API
-access, result validation, and the audit trail.
+Our approach was to:
 
-We set three practical objectives for the PoC:
-
-1. **Centralize trust and policy.** Keep the Onomondo organization API key on a
-   controlled VPS and prevent devices from submitting arbitrary upstream JSON
-   or APDU commands.
-2. **Separate the two communication planes.** Treat SGP.32/ESipa profile
-   management and the device application's MQTTS channel as independent paths,
-   even though both use the same modem and mobile packet-data connection.
-3. **Preserve control through a profile switch.** Persist operation state on the
-   backend, tolerate temporary loss of device connectivity, validate the returned
-   SGP.32 outcome, and allow the device channel to reconnect on the new profile.
+- Keep credentials, authorization, safety checks, and audit history on the backend.
+- Separate SGP.32 profile management from application MQTTS traffic, while using the same cellular connection.
+- Keep operation state through profile switches and verify that both profile management and application connectivity recover.
 
 ### 1.2 PoC overview
 
 ![Onomondo SGP.32 PoC architecture](architecture.png)
 
-The blue path is our device application and management channel. It carries
-allowlisted commands, results, presence, and network telemetry over MQTTS using
-a unique device identity. The green path is the SGP.32 management plane: our
-backend creates an order through the Onomondo REST API, and the IPAe inside the
-physical eUICC independently retrieves and executes it through the Onomondo
-eIM. The backend does not tunnel SGP.32 packages through MQTT.
-
-This separation is deliberate. A working MQTT connection proves application
-connectivity, not completion of an SGP.32 order. Conversely, a successful
-SGP.32 result proves that the eUICC reached the eIM, not that the customer's
-MQTT or business service is reachable. We correlated both views during validation.
+The blue path carries device commands, telemetry, and results over MQTTS. The green path carries
+SGP.32 work: our backend creates an Onomondo order, and IPAe on the eUICC retrieves and executes it
+through the eIM.
 
 ### 1.3 Scope boundaries
 
-The PoC includes a deployed VPS backend, authenticated HTTPS and MQTTS,
-PostgreSQL state and audit history, a physical Onomondo eUICC, a SIMCom modem,
-and a laptop-hosted reference agent designed for later MCU porting. We validated
-real profile download, enable, connectivity transition, recovery, rollback, and
-deletion of disabled disposable profiles.
+The PoC includes a deployed VPS backend, HTTPS and MQTTS, PostgreSQL, a physical Onomondo eUICC, a
+SIMCom modem, and a laptop-hosted agent intended for later MCU porting.
 
-The PoC does **not** replace the Onomondo eIM or the IPAe, implement SGP.32 on
-the MCU, claim formal GSMA conformance, or claim production-scale performance.
-We excluded eIM trust changes and deletion of the last usable profile from
-physical testing. Section 6.2 describes the implemented guards and remaining
-recovery-policy work.
+We tested real downloads, profile switches, connectivity recovery, rollback, and deletion of
+disabled test profiles. We did not implement an eIM or IPAe, certify GSMA conformance, or test
+production scale. We excluded eIM trust changes and deletion of the last usable profile from
+physical tests. Section 6.2 describes the remaining safety work.
 
 ### 1.4 Terminology
 
-Terms used consistently in this document:
+- IoT device: a macOS laptop running our Python agent, connected by FTDI USB-UART to a SIMCom A7670E with a physical eUICC. An MCU is the intended future host.
+- Administrator: a person or system using the authenticated management API.
+- Backend: our VPS service that holds the Onomondo key, checks requests, and tracks orders.
+- Mobile network operator: the MNO/MVNO providing cellular service, not a system administrator.
 
-- **IoT device used in this PoC** — a macOS laptop running the Python reference
-  device agent, connected through an FTDI USB-UART adapter to a SIMCom A7670E modem
-  containing a physical Onomondo eUICC. A microcontroller is the intended future
-  host for the same device-side contract, but was not used for this validation;
-- **authorized administrator** — a person or external management system calling
-  the HTTPS management API after authentication;
-- **backend** — the trusted VPS service that stores the Onomondo API key,
-  enforces policy, and processes Onomondo orders;
-- **mobile network operator** — the MNO/MVNO network on which a profile
-  registers; it is not a system user or administrator.
-
-## 2. Implemented architecture
+## 2. Implemented Architecture
 
 ```text
 Authorized administrator / management system
@@ -103,226 +71,161 @@ Authorized administrator / management system
        laptop or future MCU agent
 ```
 
-The diagram shows two independent paths. MQTT commands and telemetry travel
-between the device agent and our VPS through the modem's packet-data connection.
-The backend creates SGP.32 orders through the Onomondo REST API; the IPAe inside
-the eUICC retrieves them separately from the Onomondo eIM over ESipa. The
-backend neither forwards SGP.32 packages through MQTT nor exposes arbitrary
-APDU control.
+Our system has two cellular paths: device agent ↔ VPS over MQTTS, and eUICC IPAe ↔ Onomondo eIM over
+ESipa. The backend creates orders through the Onomondo REST API. It does not tunnel SGP.32 through
+MQTT or expose raw APDU control.
 
-### 2.1 VPS backend
+### 2.1 VPS Backend
 
-Docker Compose deploys the management API, asynchronous order worker,
-PostgreSQL state and audit storage, TLS-enabled Mosquitto, public HTTPS through
-Caddy, and a separate migration container.
+Docker Compose runs the API, order worker, PostgreSQL, TLS Mosquitto, Caddy HTTPS proxy, and a
+migration container.
 
-The backend:
+The backend keeps the API key in a server-side secret file, validates allowed requests, serializes
+operations per EID, and records `resourceId`, correlation IDs, and audit history. It polls new →
+work → done and checks the outcome; done alone is not success. Idempotency prevents duplicate
+submissions when the same request is retried with the same idempotency key. Local history survives
+upstream record cleanup. Keys and activation codes are excluded from API/MQTT responses.
 
-- stores the organization-wide API key in a server-side secret file;
-- never returns the key or activation codes in HTTPS/MQTT responses;
-- creates orders, records `resourceId`, and polls `new → work → done`;
-- validates `outcome` instead of treating `done` as success;
-- serializes state-changing operations per EID;
-- uses idempotency and correlation identifiers;
-- retains local history beyond upstream order retention;
-- separates the Onomondo transport adapter from policy;
-- rejects arbitrary upstream JSON supplied by an IoT device.
+### 2.2 MQTT Boundary
 
-### 2.2 MQTT boundary
+MQTT uses TLS on port 8883, separate backend/device credentials, and per-device topic ACLs. We
+tested presence, diagnostics, telemetry, operation-status notifications, command expiry, and
+persistent deduplication through the modem’s native TLS/MQTT stack. QoS 1 provides at-least-once
+publisher-to-broker delivery; command IDs handle duplicates.
 
-MQTT uses TLS on port `8883`. The backend and every IoT device have separate
-credentials and topic ACLs; devices cannot access each other's topics.
+SGP.32 orders are submitted through authenticated HTTPS. Adding device-originated order requests
+requires an EID-scoped MQTT handler using the same backend checks. The Onomondo key never goes to
+the device or broker.
 
-We validated retained presence, modem diagnostics, command IDs, TTL and
-deduplication, normalized network telemetry, and
-asynchronous normalized SGP.32 operation-status notifications. The application
-channel was physically tested through the A7670E native TLS/MQTT stack over
-cellular packet data. MQTT QoS 1 provides at-least-once publisher-to-broker
-delivery; command-ID deduplication makes duplicates safe.
+### 2.3 IoT Device Agent and Modem
 
-Our backend accepts SGP.32 orders through the authenticated HTTPS management
-API. Submitting SGP.32 orders over MQTT is not currently implemented.
+The laptop agent controls the A7670E over one shared UART owner. It separates AT replies from
+unsolicited events, gathers diagnostics, uses modem-native TLS/MQTT, accepts only allowed commands,
+and masks sensitive identifiers.
 
-The Onomondo key is never sent over MQTT, and MQTT is not an ESipa transport.
-Device-originated SGP.32 requests would need a separate authenticated,
-EID-scoped consumer that invokes the same backend validation and policy.
+An MCU port must preserve the message schema, device identity, allowed commands, expiry checks,
+persistent command-ID journal, and TLS validation. It must not receive the Onomondo key.
 
-### 2.3 IoT device agent and modem
+## 3. Validation Scope and Levels
 
-The reference agent runs on a laptop and controls a SIMCom A7670E over USB-UART.
-It provides single-owner serial transport, an AT engine with separate URC
-handling, an A7670E diagnostics adapter, modem-native SIMCom MQTT/TLS behind a
-transport abstraction, an allowlisted dispatcher, persistent deduplication, and
-redaction of IMSI, IMEI, and other sensitive identifiers.
+### 3.1 Deployed Infrastructure
 
-The logic is separated from Python/VPS details for later MCU portability. An MCU
-implementation must preserve the MQTT schema, unique device credentials,
-allowlist, TTL, command-ID journal, and TLS validation, but not the Onomondo key.
+We implemented:
 
-**Evidence:** [Modem-native MQTTS observations](../evidence/MQTT_MODEM_TRANSPORT.md#observations).
+- VPS service startup, live/ready health checks, administrator authentication, migrations, and persistence.
+- Worker restart recovery, idempotency, deduplication, correlation, and audit history.
+- Broker TLS and device ACLs: port 8883 exposed, plaintext 1883 closed.
+- API → worker → MQTTS → device → result, plus presence and telemetry.
 
-## 3. Validation scope and levels
+### 3.2 Operations Executed on a Physical eUICC
 
-### 3.1 Deployed infrastructure
+We downloaded profiles and ran lifecycle operations on the physical eUICC over the modem’s cellular
+connection. IPAe executed the work. We checked inventory and modem state using trusted HTTP
+diagnostic clients and backend integration tests.
 
-We validated the following on our Docker Compose VPS deployment:
+We validated:
 
-- all service startup and health checks, including `health/live` and
-  `health/ready`;
-- administrator authentication, PostgreSQL migrations and persistence;
-- polling recovery after worker restart, idempotency, deduplication, correlation
-  identifiers, and audit history;
-- Mosquitto TLS, per-device credentials/topic ACLs, closed plaintext port
-  `1883`, and exposed MQTTS port `8883` only;
-- management API → worker → MQTTS command → device result;
-- presence, modem diagnostics, and normalized network telemetry.
+- eUICC inventory, `listProfileInfo`, `getRAT`, `listEim`, and EDR.
+- Order creation, new → work → done, and outcome checks.
+- Downloads, switching among four profiles, SIM REFRESH, LTE registration, packet data, and reconnection.
+- Autonomous rollback, the previous profile becoming disabled after a switch, and deletion of a disabled test profile while preserving the baseline.
+- Activation-code reuse, facility lists/lookups, /rest, /work, and completed-order deletion without changing a profile.
 
-### 3.2 Operations executed on a physical eUICC
+Both SGP.32 and modem-native MQTTS worked over cellular data. We correlated order results with modem
+observations during testing. Making backend success depend on application-health checks remains
+future work.
 
-We downloaded profiles and executed lifecycle operations on the physical eUICC
-using the SIMCom modem's cellular connection. IPAe received and executed the
-SGP.32 work on the card. We then checked the profile inventory and modem state.
+### 3.3 Onomondo API Coverage
 
-We submitted orders through trusted HTTP diagnostic clients and also tested
-the management-backend integration. Our validation covered:
+Our backend supports validated requests for eIM information, eUICC inventory, download, PSMO, eCO,
+EDR, eUICC configuration, order views/cleanup, polling, rate-limit handling, and audit retention.
 
-- eUICC inventory synchronization;
-- `listProfileInfo`, `getRAT`, `listEim`, and EDR;
-- order creation, `new → work → done`, and outcome validation;
-- additional-profile download using activation codes;
-- enable, SIM REFRESH, LTE registration, packet data, and device reconnect;
-- switching between the bootstrap and additional profiles;
-- automatic rollback when a new profile could not reach the eIM;
-- transition of the previous profile to disabled when another was enabled,
-  and deletion of a disabled disposable profile while preserving recovery;
-- repeated download using a reusable activation code;
-- facility lists/lookups, `/rest`, active `/work`, and safe deletion of a
-  completed order record without deleting a profile.
+We did not physically test eIM trust changes, manual eUICC master-data changes, auto-enable,
+fallback, or deletion of the last eIM/profile. Onomondo warned that some of these operations could
+remove connectivity or remote management, and reported bugs and unresolved fallback behavior. These
+tests remain deferred until we have a verified recovery procedure and the relevant beta limitations
+are clarified. Request validation and confirmation gates do not replace recovery checks and
+runbooks.
 
-We validated both cellular paths: physical SGP.32 profile management and the
-device application's modem-native MQTTS channel. We correlated order outcomes
-with inventory and modem observations. Our backend evaluates the upstream
-outcome; making operation success depend on application-connectivity checks
-remains a production-hardening task.
+## 4. Validated Onomondo API Surface
 
-### 3.3 Onomondo API coverage
-
-The backend implements typed requests and policy for the documented surface:
-eIM information, eUICC inventory, `download`, `psmo`, `eco`, `edr`, `euicc`,
-create/list/lookup/delete, `/rest`, `/work`, polling, outcome validation,
-rate-limit handling, and local audit retention.
-
-During validation, low-level HTTP clients captured the exact upstream contracts
-used by the same typed backend adapter. Those clients and raw responses remain
-in the private engineering repository. The key remains on the VPS; devices use
-the diagnostics/status MQTT channel and receive no raw management access.
-
-We implemented request validation for the documented API surface, but excluded
-eIM trust changes, manual eUICC master-data changes, auto-enable, fallback, and
-deletion of the last eIM or profile from physical tests.
-Schema and confirmation checks cover high-risk request types, but they do not
-constitute complete recovery validation. Recovery runbooks and stronger guards
-remain production-hardening requirements (see Section 6.2).
-
-## 4. Validated Onomondo API surface
-
-This section summarizes the upstream contracts exercised during validation.
-Raw requests and responses remain in the private engineering record.
+Our private engineering records contain the diagnostic commands and condensed responses used to
+validate these API contracts.
 
 ### 4.1 eIM
 
-`GET /eim` returned the eIM identity/version, ESipa configuration, configuration
-artifacts, certificates, root-CI metadata, and initial configuration data. It
-does not require an online eUICC, but contains sensitive provisioning artifacts.
+GET /eim returned identity/version, ESipa settings, configuration artifacts, certificates, root-CI
+metadata, and initial configuration data. It works without an online eUICC, but its provisioning
+data is sensitive.
 
-### 4.2 eUICC inventory
+### 4.2 eUICC Inventory
 
-`GET /euicc` returned five organization eUICCs, their EIDs and eIM master
-metadata, counters, association tokens, signature metadata, pagination, and
-validation/authentication errors.
+GET /euicc returned five organization eUICCs with EIDs, counters, association tokens, signature
+metadata, and pagination. We also tested validation and authentication errors.
 
 ### 4.3 Download
 
-We validated profile download and installation on the physical eUICC over
-the modem's cellular connection, including order creation, `new → work → done`,
-list/lookup, reuse after deletion/unbinding in the tested sequence, and
-independent confirmation with `listProfileInfo`. We have not established how
-every download failure affects partial profile state.
-Activation codes are read from an ignored mode-`0600` file and excluded from
-tracked evidence.
+We tested physical downloads, order states, list/lookup, reuse after deletion/unbinding, and
+independent inventory checks. We have not established partial-profile behavior for every download
+failure. Activation codes came from ignored mode-0600 files and were excluded from public evidence.
 
 ### 4.4 PSMO
 
-We physically validated profile listing and filters, `tagList`, raw/normalized
-results, `getRAT`, `enable` with rollback, autonomous rollback, switching among
-four profiles, deletion of a disabled disposable profile, redownload,
-concurrent read-only PSMOs, per-EID mutation serialization, and order
-list/lookup/delete.
+We tested profile listing/filtering, `tagList`, raw/normalized results, `getRAT`, enable with
+rollback, autonomous recovery, four-profile switching, disabled-profile deletion, redownload,
+concurrent read-only PSMOs, per-EID serialization, and order list/lookup/delete.
 
-We did not disable the last active profile or execute production mutations for
-`configureAutoEnable`, fallback attributes, or `setDefaultDpAddress`.
+We did not disable the last active profile or physically change `configureAutoEnable`, fallback
+attributes, or `setDefaultDpAddress`.
 
 ### 4.5 eIM Configuration Operations (eCO)
 
-An eUICC keeps a list of **eIM servers that are trusted to manage it remotely**.
-The eCO API reads or changes that trust list. We successfully used `listEim` to
-ask the physical card which eIMs are configured, and validated the corresponding
-order list and lookup endpoints.
+eCO reads or changes the eUICC’s trusted eIM list. We tested `listEim` and order list/lookup, but
+did not execute `addEim`, `updateEim`, or `deleteEim`.
 
-We deliberately did not execute `addEim`, `updateEim`, or `deleteEim`. These
-operations change the card's management trust rather than its mobile-network
-profile. Deleting or misconfiguring the current eIM can make further remote
-management impossible. Onomondo confirmed that the API does not prevent deletion
-of the last eIM; recovery would then require device-side initial eIM provisioning.
+Wrong trust settings can remove remote management. Onomondo told us that the last eIM can be deleted
+and recovery would require device-side initial provisioning; we did not test that destructive case.
 
 ### 4.6 eUICC Data Request (EDR)
 
-EDR is a **read-only request for technical data stored by the eUICC**. The caller
-supplies a `tagList`: a compact list of BER-TLV field identifiers that specifies
-which data objects to return. It is comparable to selecting fields in a query;
-the tags do not contain commands or new values to write to the card.
+EDR reads eUICC data selected by BER-TLV identifiers in `tagList`. These tags select fields, not
+commands. We tested real EDR execution and valid, invalid, and edge-case selectors.
 
-We sent a real EDR through the eIM to the physical eUICC, received and decoded
-the terminal result, and tested valid, invalid, and edge-case tag selections.
-Depending on the requested tags, a response can include eUICC information,
-certificates, default provisioning-server addresses, IPA capabilities, device
-information, or identifiers. EDR does not change a profile, but its output can
-still contain sensitive or opaque ASN.1 data and must therefore be redacted in
-logs and user-facing responses.
+Responses can contain card/IPA information, certificates, provisioning addresses, identifiers, and
+opaque ASN.1. They require redaction even though EDR does not change a profile.
 
-### 4.7 eUICC configuration
+### 4.7 eUICC Configuration
 
-We validated facility list/lookup. `POST /orders/euicc` has no read-only form and
-changes eIM-local master data without card interaction. We did not change
-`counterValue`, `associationToken`, `signAlgo`, `signPubKey`, or
-`consumerEuicc`; invalid values may break later signed-package verification.
+We tested facility list/lookup. POST /orders/euicc changes eIM-local master data without card
+interaction and has no read-only form. We did not change `counterValue`, `associationToken`,
+`signAlgo`, `signPubKey`, or `consumerEuicc`; invalid values can break later signed-package
+verification.
 
-### 4.8 Operational views
+Onomondo advised that manual `counterValue`/`associationToken` changes are normally unnecessary
+unless eIM configuration changes. The reply did not give a complete recovery procedure or answer the
+`signAlgo`/`signPubKey` ownership questions. We keep these changes outside physical validation.
 
-We validated `/rest`, `/work`, keyset pagination, `absent`, retention behavior,
-completed-order deletion, facility lists/lookups, HTTP 401/403/400 cases, and
-backend order polling configured at 15-second intervals. Some diagnostic
-view checks used shorter intervals. We have not benchmarked upstream rate limits.
+### 4.8 Operational Views
 
-## 5. Physical profile test result
+We tested /rest, /work, keyset pagination, absent handling, retention observations, completed-order
+deletion, facility views, and HTTP 401/403/400 cases. Backend order polling uses 15-second
+intervals; some diagnostic views used shorter intervals. We did not benchmark upstream rate limits.
 
-We installed three additional profiles alongside the bootstrap profile,
-demonstrating storage of at least four profiles. We did not measure maximum
-capacity. We enabled each additional profile separately. After SIM REFRESH,
-the modem reported the new ICCID, registered on LTE, established packet data, and restored
-DNS/Internet. We then returned the card to the bootstrap profile.
+## 5. Physical Profile Test Result
 
-After their subscriptions were activated in the Onomondo Connectivity
-Management Platform (CMP), all three profiles worked with packet data. Before
-that activation, test-profile enable attempts could not restore eIM connectivity,
-so IPAe automatically returned to the prior profile with `enableResult: ok` and
-`rollbackResult: ok`.
+We installed three test profiles alongside the baseline: at least four profiles fit on the card. We
+did not measure maximum capacity.
+
+After CMP subscription activation, each test profile enabled, changed the modem’s ICCID, registered
+on LTE, attached packet data, and restored DNS/connectivity. We then restored the baseline. Before
+activation, a failed registration caused autonomous recovery with `enableResult=ok` and
+`rollbackResult=ok`.
 
 ### 5.1 Representative evidence
 
-Raw modem traces and repeated polling responses are kept out of this overview.
-The table below links each claim to a sanitized execution record containing the
-test boundary, terminal outcomes, and final observed state.
+The links below contain scenario descriptions and excerpts from actual execution records.
+Identifiers and secret-file paths use consistent placeholders; repeated polling is condensed. These
+are not complete raw terminal captures.
 
 | Validation | Representative observation | Detailed record |
 | --- | --- | --- |
@@ -331,251 +234,181 @@ test boundary, terminal outcomes, and final observed state.
 | Working connectivity on additional profiles | Each profile returned `enableResult=ok`; the modem reported roaming LTE registration, packet attachment, an active PDP context, and successful DNS | [Successful-connectivity scenario](../evidence/CONNECTIVITY_AND_ROLLBACK.md#successful-connectivity-scenario) |
 | Safe cleanup and final state | A disabled disposable profile returned `deleteResult=ok`; the same activation code was reusable, and the final inventory preserved the enabled baseline | [Profile lifecycle conclusions](../evidence/PROFILE_LIFECYCLE.md#conclusions) |
 
-Selected results from our lifecycle and transport tests:
+We omit or mask EIDs, ICCIDs, IMSIs, IMEIs, activation codes, certificates, and opaque payloads.
+Separate runs remain separate in the [public evidence repository](https://github.com/Borissimus/onomondo_evidence).
 
-```text
-profile download       successResult
-profile enable         enableResult=ok
-LTE registration       registered_roaming
-packet attachment      true
-PDP context            active
-MQTTS reconnect        succeeded
-baseline restore       enableResult=ok
-test profile delete    deleteResult=ok
-final baseline state   enabled
-```
+## 6. Management Model
 
-EIDs, ICCIDs, IMSIs, IMEIs, activation codes, certificates, and opaque diagnostic
-payloads are omitted or masked in this summary. The linked records retain only
-the minimum sanitized evidence required to reproduce and audit the conclusions.
-Full raw execution logs are retained in the private engineering repository and
-can be provided for authorized review.
+Administrators initiate SGP.32 operations through our backend’s HTTPS API. The backend validates
+requests, creates orders through the Onomondo API, and tracks their outcomes. MQTT carries
+diagnostics, presence, telemetry, and operation status.
 
-## 6. MQTT management model
+The management workflow covers request validation, order execution, status reporting, and
+connectivity verification:
 
-The implemented MQTT channel carries device presence, modem telemetry,
-diagnostics requests/results, and backend SGP.32 operation-status notifications.
-Administrators submit allowlisted SGP.32 orders through authenticated HTTPS.
-We validated profile download and installation on the physical eUICC over
-cellular data, alongside MQTTS messaging through the modem itself. Adding
-MQTT-based order submission would extend the command interface; the two
-cellular transport paths are already validated.
-
-The backend supports inventory, EDR, PSMO, download, eCO, eUICC configuration,
-and operation status through its HTTPS interface. The organization API key
-stays on the server; devices receive neither the key nor arbitrary APDU access.
-
-```text
-1. Authenticate the HTTPS administrator and validate the requested EID.
-2. Validate the allowlisted order and require confirmation where applicable.
-3. Check recent profile inventory for lifecycle mutations.
+1. Authenticate the administrator and validate the EID.
+2. Validate the allowed order and required confirmation.
+3. Check recent inventory for lifecycle changes.
 4. Create a durable operation under per-EID serialization.
-5. Use the server-side credential to submit the order.
-6. Persist resourceId and poll with backoff/Retry-After.
-7. Validate the concrete upstream outcome and retain local audit history.
-8. Publish a normalized operation-status notification to the bound device.
-9. Correlate profile inventory and modem/application observations during validation.
-```
+5. Submit with the server-side credential.
+6. Store `resourceId` and poll with backoff/`Retry-After`.
+7. Validate the outcome and retain audit history.
+8. Publish normalized status to the bound device.
+9. Correlate inventory and application connectivity during validation.
 
-### 6.1 Active-profile switching
+### 6.1 Active-Profile Switching
 
-`enable` arrives through the current profile. SIM REFRESH ends the old packet
-session and temporarily disconnects MQTT. With rollback requested, our tests
-showed both successful reconnection and autonomous restoration of the previous
-profile after failed connectivity.
-We retain the working baseline as a recovery option.
-Backend order state and audit history survive the disconnect. `enableResult: ok`
-records the enable result, but must be read together with any `rollbackResult`
-and the final inventory. Application success additionally requires MQTT, DNS,
-and the target service to recover.
+Profile switching can interrupt cellular connectivity and the MQTT session. With rollback requested,
+we observed successful cellular connectivity on the new profiles after CMP activation and
+restoration of the baseline after failed connectivity before activation. Backend operation state and
+audit history persist independently of the device connection.
 
-### 6.2 Backend safety policy
+Read `enableResult` together with `rollbackResult` and final inventory. Application success also
+requires DNS, MQTT, and the target service to recover.
 
-The current backend requires recent profile inventory for lifecycle changes,
-rejects deletion of an enabled or last profile, and rejects disabling the only
-enabled profile. It serializes active operations per EID and does not blindly
-repeat an ambiguous POST. The allowlist defaults `enable.rollback` to `true`
-when omitted, but accepts an explicit `false`.
+### 6.2 Backend Safety Policy
 
-State-changing request types require an authenticated administrator and
-`confirm=true`. Download activation codes are encrypted in queued operation
-storage and redacted from responses and audit output. Arbitrary upstream
-operation names and device-side raw APDU commands are not accepted.
+Our backend requires recent profile inventory for enable, disable, and delete operations. It blocks
+deletion of an enabled or last profile, blocks disabling the only enabled profile, and serializes
+active operations per EID. It does not blindly repeat an ambiguous POST. Our backend defaults
+`enable.rollback` to true but accepts explicit false; the Onomondo API documents a default of false.
 
-We still need to track which disabled profile has verified working connectivity,
-enforce a last-eIM count guard, and validate a recovery runbook. Our current
-confirmation flag uses the same administrator identity; it does not provide
-a separate privileged role or multi-party approval.
+State-changing orders require administrator authentication and `confirm=true`. Queued activation
+codes are encrypted and redacted from responses/audit. Arbitrary upstream operation names and
+device-side APDUs are rejected.
 
-## 7. Observed Onomondo and SGP.32 beta behavior
+We still need verified recovery-profile tracking, last-eIM protection, and an enforced recovery
+workflow. Confirmation uses the same administrator identity; it is not a separate privileged role or
+multi-party approval.
 
-We distinguish the beta integration context we used during the PoC from our
-own observations and engineering recommendations. We did not independently
-validate the vendor roadmap or formal conformance.
+## 7. Observed Onomondo and SGP.32 Beta Behavior
 
-### 7.1 Transport and conformance
+### 7.1 Activation Codes and Download
 
-The beta integration information available during our PoC described HTTPS and
-ASN.1 support, work toward full SGP.32 v1.2/SGP.33-3 compliance, and planned
-CoAP and JSON bindings.
+**Our experience.** We deleted a disabled profile, confirmed its absence with `listProfileInfo`, and
+downloaded it again using the same activation code. We needed Onomondo’s clarification to understand
+reuse conditions and how to retry after an interrupted or ambiguous download.
 
-Our tests exercised HTTPS API integration and physical eUICC/IPAe execution.
-We did not test CoAP, alternative ESipa JSON bindings, or formal conformance.
-The backend validates returned outcomes; it does not independently implement
-SGP.32 signature verification or establish SGP.33 certification.
+**Recommendation.** Extend the existing workflow with a recovery example showing how to reconcile
+order status with profile inventory before resubmitting. Cover a lost POST response, reuse after
+deletion and EID unbinding, and how the previously advised 100-attempt limit should be applied.
 
-### 7.2 Activation codes and download
+**Evidence:** [Activation-code reuse](../evidence/PROFILE_LIFECYCLE.md#executed-sequence-and-observations).
 
-**Our observation.** We deleted a disabled test profile, confirmed its absence
-with `listProfileInfo`, and downloaded it again using the same activation code.
-Subsequent installations brought the inventory to four profiles while
-preserving the baseline. This demonstrates reuse and a capacity lower bound
-in our tested setup; it is not a universal activation-code reuse guarantee.
-We did not establish duplicate-rejection and partial-installation behavior
-across all download failure scenarios.
+### 7.2 Rollback
 
-**Engineering recommendation.** After an ambiguous submission, reconcile the
-existing order and actual profile inventory before authorizing another download.
-Do not interpret a temporary absence from inventory as proof that pending work
-cannot still complete. Bound polling and retries separately; our tests do not
-justify a universal limit of 100 attempts or automatic repeated download POSTs.
+**Our experience.** Before CMP activation, `enableResult=ok` plus `rollbackResult=ok` was followed
+by an enabled baseline in inventory. One run took about 13 minutes from observed work to done,
+including execution and polling delays; this is not the internal IPAe timer. After CMP activation,
+all three profiles connected without a rollback result.
 
-**Evidence:** [Installation, deletion, and activation-code reuse](../evidence/PROFILE_LIFECYCLE.md#executed-sequence-and-observations).
-This is a sanitized sequence summary, not a complete raw execution log.
+**Recommendation.** Extend the documented rollback parameter and result with an example
+distinguishing successful switching from recovery to the previous profile. Explain the trigger
+conditions, timing settings for the supplied IPAe, and why application-only connectivity failures do
+not trigger rollback. Explain the consequences of `rollback=false` in the existing switching example
+and show when to request `rollback=true`.
 
-### 7.3 Rollback
+**Evidence:** [Recovery](../evidence/CONNECTIVITY_AND_ROLLBACK.md#recovery-scenario) and [post-CMP connectivity](../evidence/CONNECTIVITY_AND_ROLLBACK.md#successful-connectivity-scenario).
 
-**Our observation.** We requested rollback before CMP activation and received
-both `enableResult=ok` and `rollbackResult=ok`. A subsequent inventory confirmed
-that the baseline was enabled again. In one run, we observed
-approximately 12 minutes 42 seconds from `work` to `done`; this includes
-execution and observation delays and is not a measurement of the IPAe's internal
-timeout. After CMP activation, each additional profile established packet data
-without a rollback result.
+### 7.3 Profile Policy Rules
 
-**Engineering recommendation.** Preserve a known-working recovery profile and
-request rollback explicitly. A recovery/bootstrap profile is not necessarily
-a profile with the SGP.32 `fallbackAttribute`. Check the complete outcome and
-final inventory, then independently verify network registration, packet data,
-DNS, and MQTTS/application recovery. Treat these as separate success criteria.
+**Our experience.** We initially interpreted `ppr1=true` and `ppr2=true` from `getRAT` as
+restrictions on the installed profile. Onomondo clarified that these describe rules the eUICC can
+accept, not the profile’s active policy, and that `EEEEEE` means any operator.
 
-IPAe rollback must not be used as an application-health guarantee. Our tests
-did not isolate a failure where the eIM remained reachable but MQTT failed.
-That case needs its own health monitoring and recovery policy. Use the observed
-operation duration to inform deadlines, not as a guaranteed rollback timer.
+**Recommendation.** Clarify the authorization-table context in `GetRatPsmo` and `RatEntry`, with an
+annotated response explaining the `EEEEEE` wildcard. Explain how clients can determine an installed
+profile’s active policy before attempting a state change.
 
-**Evidence:** [Autonomous recovery](../evidence/CONNECTIVITY_AND_ROLLBACK.md#recovery-scenario) and
-[connectivity after CMP activation](../evidence/CONNECTIVITY_AND_ROLLBACK.md#successful-connectivity-scenario).
+### 7.4 Fallback and Auto-Enable
 
-### 7.4 Profile policy rules
+**Our experience.** We needed direct clarification to understand fallback eligibility, how to
+identify the fallback profile, and the result returned by `configureAutoEnable`. Onomondo reported
+that fallback information was available only in `debuginfo`, the supplied profiles lacked fallback
+permission, and `smdpOid` had an encoding bug. The Kigen fallback trigger was still being
+investigated.
 
-`getRAT` reports rules the eUICC can accept, not radio technologies or current
-profile policy. PPR1 prevents disable, PPR2 prevents delete, and `EEEEEE` means
-any mobile operator in the beta interpretation recorded for this integration.
-Our integration information described the tested Onomondo profiles as carrying
-neither PPR1 nor PPR2. We cannot infer that profile-specific property from
-`getRAT` alone.
+We blocked `smdpOid` in our backend and deferred physical fallback and auto-enable tests. These
+limitations left us without a validated recovery scenario for those features.
 
-Our physical `getRAT` request returned `ppr1=true`, `ppr2=true`, and
-`allowedOperators.mccMnc=EEEEEE`. These are rule-authorization-table values, not
-evidence that the active profile is protected from disable/delete. Our successful
-lifecycle tests are separate evidence about the disposable profiles. Do not
-infer current profile policy or a fleet-wide property from this table alone.
+**Recommendation.** Document how clients should read fallback status and eligibility, preferably
+through normalized REST fields. Resolve the difference between `configureAutoEnableResult` in the
+OpenAPI schema and `configureImmediateEnableResult` in the written reply. Confirm the current status
+of the `smdpOid` issue and the supplied IPAe’s fallback trigger, and document auto-enable recovery
+limitations.
 
-### 7.5 Fallback and auto-enable
+### 7.5 Destructive Operations
 
-`fallbackAttribute` is currently visible only in raw `debuginfo`; REST
-normalization omits it. Missing `fallbackAllowed` makes a profile ineligible,
-and current test profiles do not support fallback. `configureAutoEnable.smdpOid`
-has a known encoding bug and must not be sent. Automatic enable has no rollback
-guarantee. We treated these as beta integration constraints; we did not
-physically exercise these behaviors.
+**Our experience.** We safely deleted a disabled test profile while preserving the working baseline.
+Onomondo confirmed that the eIM does not protect the last profile or eIM configuration. We deferred
+those destructive tests because we did not have a verified recovery procedure for the supplied
+cards.
 
-Our backend rejects `configureAutoEnable.smdpOid`, and the regression suite
-covers that rejection. We did not physically configure fallback or auto-enable.
-Preserving a working baseline in our tests therefore does not demonstrate
-support for either feature.
+**Recommendation.** Add explicit consequences and required client checks to the existing disable,
+delete, and `deleteEim` documentation. Explain that `lastEimDeleted` reports deletion rather than
+preventing it. Extend the existing initial eIM configuration information with a tested device-side
+`AddInitialEim` recovery example for the supplied cards.
 
-### 7.6 Destructive operations
+**Evidence:** [Test boundary](../evidence/PROFILE_LIFECYCLE.md#test-boundary) and [lifecycle conclusions](../evidence/PROFILE_LIFECYCLE.md#conclusions).
 
-The beta integration context warns that upstream acceptance is not a safety
-guarantee: removal of the last usable profile or eIM can leave a device without
-remote recovery. The described `lastEimDeleted`/local `AddInitialEim` recovery
-behavior was not exercised in our PoC. We did not delete the last profile or eIM.
+### 7.6 Concurrency, Cancellation, and Retention
 
-**Our assessment.** For unattended devices, an accepted destructive operation
-can still be operationally unsafe. Losing remote access can require physical
-intervention, so the management backend must own the safety decision rather
-than rely on upstream rejection or a device-side UI check.
+**Our experience.** Concurrent read-only PSMOs completed successfully in our diagnostic tests.
+Deleting an archived completed order returned deleted, followed by absent, without changing the
+profile. Another completed result remained available after more than 24 hours; we did not measure
+its full retention period. Following Onomondo’s clarification, we serialize backend operations per
+EID and retain results locally.
 
-**Our observation.** Physical deletion was limited to a disabled disposable
-profile while we preserved a working baseline. We describe our implemented
-guards and their limits in Section 6.2. Our current confirmation flag does not
-provide multi-step authorization or last-eIM protection.
+**Recommendation.** Explain ordering guarantees between separate orders for the same EID, including
+across facilities and connections. Define DELETE behavior in new and work states and enforce safe
+cancellation server-side, since the state can change after a client checks it. Reconcile the
+documented absence of automatic cleanup for completed orders with the earlier written reply
+describing seven-day retention.
 
-**Engineering recommendation.** Add enforced protection for the last verified
-recovery profile and last management relationship, recheck relevant state before
-execution, and require a separately authorized maintenance/recovery workflow for
-operations that could remove remote access. Client-side checks can improve the
-operator experience but must not substitute for backend enforcement.
+### 7.7 Connectivity Management Platform
 
-**Evidence:** [Physical test boundary](../evidence/PROFILE_LIFECYCLE.md#test-boundary) and
-[profile lifecycle conclusions](../evidence/PROFILE_LIFECYCLE.md#conclusions). We preserved the baseline throughout these tests.
+An installed, enabled profile also needs an active CMP subscription.
 
-### 7.7 Concurrency, cancellation, and retention
+- Before CMP activation: enable ok → registration denied → rollback ok.
+- After CMP activation: enable ok → LTE and packet data → no rollback.
 
-Our backend serializes operations per EID. Separate diagnostic tests also
-completed concurrent read-only upstream PSMOs; they do not establish a universal
-upstream scheduling or cross-client locking guarantee.
+**Recommendation.** Add CMP subscription activation to the test-profile setup checklist and link it
+from the download and enable workflow. Explain that profile installation, profile enablement, and
+subscription activation are separate checks, and show how to verify readiness before switching.
 
-Deleting one completed read-only order produced `deleted`, followed by `absent`
-on lookup and repeated deletion, without changing the profile. We could still
-retrieve a completed result after more than 24 hours; we did not measure its final
-retention duration. Previously reported seven-day
-retention and approximately 48-hour `noshowOrder` limits are integration context,
-not durations established by those tests.
+### 7.8 Conclusions and Feedback
 
-**Engineering recommendation.** Retain outcomes locally and avoid deleting
-in-flight orders. The backend rejects deletion when its precheck sees `work`,
-but a `new` order can be collected between that check and DELETE. This race
-means we cannot guarantee cancellation using the precheck alone. We recommend
-limiting cleanup to archived terminal orders; deleting a record does not undo
-a card-side mutation.
+We validated the core profile lifecycle through the Onomondo API and physical eUICC, alongside a
+separate modem-native MQTTS application channel. The main integration challenge was understanding
+failure and recovery behavior well enough to automate operations safely.
 
-### 7.8 Connectivity Management Platform
+Onomondo’s direct answers helped resolve important questions. The most useful additions would be
+practical recovery examples, explicit cancellation behavior for each order state, and a versioned
+list of known issues and workarounds. The documented cleanup policy should also be reconciled with
+the earlier written retention guidance. Test-profile setup should explicitly include CMP
+subscription activation: in our tests, the additional profiles only gained connectivity after this
+step.
 
-An installed and enabled profile still needs an active CMP subscription.
+These improvements would reduce integration effort and help clients build safer automation.
 
-```text
-Before CMP activation: enable ok → registration denied → rollback ok
-After CMP activation:  enable ok → LTE + packet data → no rollback
-```
+## 8. Final Status
 
-## 8. Final status
+### 8.1 Confirmed Capabilities
 
-### 8.1 Confirmed capabilities
+We confirmed:
 
-We confirmed the following in our PoC:
+- Physical SGP.32 downloads, enable, rollback, disabled-profile deletion, and code reuse over cellular data.
+- SIM REFRESH handling, all three test profiles working after CMP activation, and at least four stored profiles.
+- VPS integration and modem-native MQTTS with device authentication and topic ACLs, without the Onomondo key on the device.
+- Validated HTTP request support and confirmation/lifecycle guards for the documented API surface, within the physical-test limits above.
 
-- physical eUICC/IPAe execution of SGP.32 orders and profile downloads over the
-  modem's cellular connection;
-- correct A7670E handling of SIM REFRESH and profile switching;
-- working download, enable, rollback, disabled-profile deletion, and activation-code reuse;
-- all three disposable profiles working after CMP activation;
-- storage of at least four profiles on one eUICC;
-- working backend/VPS integration and a modem-native MQTTS application channel
-  over cellular packet data, with per-device authentication and topic ACLs;
-- no need for an Onomondo organization key on the IoT device;
-- allowlisted HTTP request coverage for the documented API facilities, with
-  schema validation, confirmation gates, and the lifecycle guards described
-  above. Physical-test boundaries are listed in Sections 3 and 4.
+### 8.2 Production-Hardening Work
 
-### 8.2 Production-hardening work
+Next steps:
 
-- preserve existing guards and add verified-recovery-profile and last-eIM protection;
-- add stronger authorization and an enforced recovery/maintenance workflow;
-- implement device-originated SGP.32 MQTT requests if required;
-- bind profile switching to application-connectivity checks;
-- retain per-EID locking, audit, idempotency, and reconciliation under load;
-- extend regression coverage for every backend/MQTT operation;
-- port the laptop agent to an MCU without moving privileged credentials.
+- Add verified recovery-profile tracking, last-eIM protection, stronger authorization, and an enforced recovery workflow.
+- Add device-originated MQTT order requests if needed.
+- Tie profile-switch success to application-health checks.
+- Test locking, audit, idempotency, and reconciliation under load; expand backend/MQTT regression coverage.
+- Port the agent to an MCU without moving privileged credentials.
+- Confirm the remaining IPAe fallback and configuration-recovery questions, and recheck version-specific API limits before enabling those features.
